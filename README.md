@@ -16,6 +16,10 @@ pi-bolt install git:github.com/yuenshingyan/pi-agent-queues
 To try a local clone without installing it, start Pi-Bolt from your project
 with `pi-bolt -e /path/to/pi-agent-queues/extensions/queues.ts`.
 
+Use `/skill:plan-agent-queues` to create or audit a plan before dispatch.
+The skill checks task ownership, file overlaps, and prerequisites. The runner
+reserves overlapping paths, but it does not enforce prerequisite order.
+
 Commit `.pi/agent-queues.json` on a clean task branch, not `main` or `master`.
 Replace the example assignments and checks with your project's own:
 
