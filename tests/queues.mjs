@@ -37,12 +37,15 @@ test('agents advance independently while one integration queue checks their comm
       (groups[index] ?? []).map(id => ({id, instructions: 'Implement fixture', paths: [`src/${id}.rs`]})),
     ]));
     agents['agent-06'].push({id: 'Held', instructions: 'Do not dispatch', hold: 'Needs approval'});
+    agents['agent-07'].push({id: 'SharedA', instructions: 'Edit the shared file', paths: ['shared/']});
+    agents['agent-08'].push({id: 'SharedB', instructions: 'Edit the shared file', paths: ['shared/data']});
     for (const [agent, tasks] of Object.entries(agents)) {
       await writeFile(join(root, `.pi/agent-queues/${agent}.json`), JSON.stringify(tasks));
     }
     const outcomes = async agent => JSON.parse(await readFile(join(root, `.pi/agent-queues/${agent}.json`), 'utf8'));
     await writeFile(join(root, '.pi/agent-queues.json'), JSON.stringify({
       version: 2, checks: [['check-fixture']], agents: Object.keys(agents),
+      prepare: [['prepare-fixture']], generated: ['derived.txt'],
     }));
     await git(root, 'add', '.');
     await git(root, 'commit', '-m', 'fixture');
@@ -66,6 +69,11 @@ test('agents advance independently while one integration queue checks their comm
       sendMessage: message => report(message.content),
       async exec(cmd, args, {cwd}) {
         if (cmd === 'git') return execute(cwd, cmd, args);
+        if (cmd === 'prepare-fixture') {
+          const files = await git(cwd, 'ls-files', 'src', 'shared');
+          await writeFile(join(cwd, 'derived.txt'), `${files}\n`);
+          return ok;
+        }
         if (cmd === 'check-fixture') {
           assert.equal(checking, false, 'only one check may use the integration worktree');
           checking = true;
@@ -84,6 +92,18 @@ test('agents advance independently while one integration queue checks their comm
         const attempt = attempts[component] = (attempts[component] ?? 0) + 1;
         if (attempt > 1) diagnostics.push(args.at(-1));
         if (component === 'Blocked') return {...ok, stdout: 'BLOCKED: Requires an approved API change.\n'};
+        if (component.startsWith('Shared')) {
+          const file = join(cwd, 'shared/data');
+          const existing = await readFile(file, 'utf8').catch(error => {
+            if (error.code === 'ENOENT') return '';
+            throw error;
+          });
+          await mkdir(dirname(file), {recursive: true});
+          await writeFile(file, existing + `${component}\n`);
+          await git(cwd, 'add', 'shared/data');
+          await git(cwd, 'commit', '-m', component);
+          return ok;
+        }
         if (component === 'CrossQueue') {
           await writeFile(join(cwd, '.pi/agent-queues/agent-01.json'), '[]\n');
           await git(cwd, 'add', '.pi/agent-queues/agent-01.json');
@@ -133,6 +153,10 @@ test('agents advance independently while one integration queue checks their comm
     assert.equal(attempts.Outline, 2, transcript);
     assert.equal(attempts.Broken, 3, transcript);
     assert.equal(attempts.OverLimit, undefined);
+    assert.equal(attempts.SharedA, 1);
+    assert.equal(attempts.SharedB, 1);
+    assert.deepEqual((await readFile(join(root, 'shared/data'), 'utf8')).trim().split('\n').sort(), ['SharedA', 'SharedB']);
+    assert.match(await readFile(join(root, 'derived.txt'), 'utf8'), /shared\/data[\s\S]*src\/Toast.rs/);
     assert.ok(diagnostics.some(prompt => prompt.includes('Outline failure')));
     assert.match(transcript, /Broken\nNot applied: Check still fails after 2 repair attempts/);
     assert.equal(await git(root, 'ls-tree', '--name-only', 'HEAD:src'), 'AfterBroken.rs\nNextToast.rs\nOutline.rs\nSlow.rs\nToast.rs');

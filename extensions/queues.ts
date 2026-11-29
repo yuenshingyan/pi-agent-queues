@@ -14,7 +14,8 @@ const REPAIR_LIMIT = 2;
 type Outcome = { state: "applied"; commit: string } |
   { state: "blocked" | "failed"; reason: string; worktree?: string };
 type Assignment = { id: string; instructions: string; hold?: string; paths?: string[]; result?: Outcome };
-type Plan = { agents: Record<string, Assignment[]>; checks: string[][]; cleanup: string[][]; persistent: boolean };
+type Plan = { agents: Record<string, Assignment[]>; checks: string[][]; cleanup: string[][];
+  prepare: string[][]; generated: string[]; persistent: boolean };
 type Task = Assignment & { agent: string };
 type Worker = { task: Task; path: string; tip?: string; reason?: string; blocked?: boolean };
 type Lane = { current?: string; phase: string; remaining: number; applied: number; setAside: number };
@@ -25,6 +26,13 @@ const short = (sha: string) => sha.slice(0, 8);
 const failure = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const eligible = (item: Assignment) => !item.hold && !item.result;
+const namespace = (path: string) => path.replace(/\/$/, "");
+const within = (file: string, path: string) => file === path || file.startsWith(`${path}/`);
+
+function overlaps(left?: string[], right?: string[]) {
+  return !left || !right || left.some((a) => right.some((b) =>
+    within(namespace(a), namespace(b)) || within(namespace(b), namespace(a))));
+}
 
 function validOutcome(value: Outcome) {
   if (value?.state === "applied") return typeof value.commit === "string" && /^[a-f0-9]{40,64}$/.test(value.commit);
@@ -38,6 +46,8 @@ async function parsePlan(text: string, readQueue: (agent: string) => Promise<str
   let agents = plan?.agents;
   const checks = plan?.checks;
   const cleanup = plan?.cleanup ?? [];
+  const prepare = plan?.prepare ?? [];
+  const generated = plan?.generated ?? [];
   const validCommands = (commands: unknown): commands is string[][] => Array.isArray(commands) &&
     commands.every((command) => Array.isArray(command) && !!command[0] &&
       command.every((arg) => typeof arg === "string" && !arg.includes("\0")));
@@ -49,7 +59,10 @@ async function parsePlan(text: string, readQueue: (agent: string) => Promise<str
   }
   if ((!persistent && plan?.version !== 1) || !agents || typeof agents !== "object" || Array.isArray(agents) ||
       Object.keys(agents).length < 1 || Object.keys(agents).length > WORKER_LIMIT ||
-      !validCommands(checks) || !checks.length || !validCommands(cleanup)) {
+      !validCommands(checks) || !checks.length || !validCommands(cleanup) || !validCommands(prepare) ||
+      !Array.isArray(generated) || Boolean(prepare.length) !== Boolean(generated.length) ||
+      generated.some((path) => typeof path !== "string" || !/^[\w.-]+(?:\/[\w.-]+)*$/.test(path) ||
+        path.split("/").some((part) => [".", "..", ".git"].includes(part.toLowerCase())) || path.startsWith(".pi/"))) {
     throw new Error("Expected version 1, one to ten agent queues, and nonempty check commands.");
   }
   const ids = new Set<string>();
@@ -69,7 +82,7 @@ async function parsePlan(text: string, readQueue: (agent: string) => Promise<str
       ids.add(item.id);
     }
   }
-  return { agents, checks, cleanup, persistent };
+  return { agents, checks, cleanup, prepare, generated, persistent };
 }
 
 function prompt(task: Task): string {
@@ -110,7 +123,8 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function runWorker(worker: Worker, base: string, ctx: ExtensionContext, signal: AbortSignal, repair?: string) {
+  async function runWorker(worker: Worker, base: string, ctx: ExtensionContext, signal: AbortSignal,
+    generated: string[], repair?: string) {
     const previousTip = worker.tip;
     worker.tip = undefined;
     worker.reason = undefined;
@@ -135,8 +149,8 @@ export default function (pi: ExtensionAPI) {
       const files = (await checked(worker.path, "git", ["diff", "--no-renames", "--name-only", "-z", base, tip])).split("\0").filter(Boolean);
       if (!files.length) throw new Error("No files changed.");
       for (const file of files) {
-        if (file === PLAN || file === QUEUE_DIR.slice(0, -1) || file.startsWith(QUEUE_DIR) || (worker.task.paths && !worker.task.paths.some((path) =>
-          file === path || file.startsWith(path.replace(/\/$/, "") + "/")))) {
+        if (file === PLAN || file === QUEUE_DIR.slice(0, -1) || file.startsWith(QUEUE_DIR) || generated.includes(file) ||
+            (worker.task.paths && !worker.task.paths.some((path) => within(file, namespace(path))))) {
           throw new Error(`Worker changed a file outside the assignment: ${file}`);
         }
       }
@@ -173,6 +187,18 @@ export default function (pi: ExtensionAPI) {
     }
     try {
       if (merge.code !== 0) throw new Error(`Integration conflict: ${await git(path, "diff", "--name-only", "--diff-filter=U")}`);
+      if (plan.prepare.length) {
+        const staged = await git(path, "write-tree");
+        for (const [command, ...args] of plan.prepare) await checked(path, command, args, 60_000, signal);
+        const altered = (await Promise.all([
+          checked(path, "git", ["diff", "--name-only", "--no-renames", "-z"]),
+          checked(path, "git", ["ls-files", "--others", "--exclude-standard", "-z"]),
+        ])).join("").split("\0").filter(Boolean);
+        if (await git(path, "write-tree") !== staged || altered.some((file) => !plan.generated.includes(file))) {
+          throw new Error("Preparation changed files outside the declared generated outputs.");
+        }
+        if (altered.length) await git(path, "add", "--", ...new Set(altered));
+      }
       const tree = await git(path, "write-tree");
       await verify(path, plan.checks, signal);
       if (await git(path, "write-tree") !== tree || await git(path, "diff", "--name-only") ||
@@ -207,6 +233,19 @@ export default function (pi: ExtensionAPI) {
     let fatal: Error | undefined;
     let hasIntegration = false;
     let running = run.lanes.size;
+    const reserved = new Set<Assignment>();
+
+    async function reserve(assignment: Assignment, lane: Lane) {
+      while (!run.stop && !signal.aborted) {
+        if (![...reserved].some((item) => overlaps(item.paths, assignment.paths))) {
+          reserved.add(assignment);
+          return true;
+        }
+        lane.phase = "waiting for overlapping paths";
+        await delay(250, undefined, { signal });
+      }
+      return false;
+    }
 
     function stopRun(error: unknown) {
       if (!signal.aborted) {
@@ -261,7 +300,7 @@ export default function (pi: ExtensionAPI) {
       let summary = "Interrupted.";
       try {
         lane.phase = "working";
-        await runWorker(worker, base, ctx, signal);
+        await runWorker(worker, base, ctx, signal, plan.generated);
         for (let attempt = 0; worker.tip && attempt <= REPAIR_LIMIT; attempt++) {
           signal.throwIfAborted();
           lane.phase = "waiting for checks";
@@ -277,7 +316,7 @@ export default function (pi: ExtensionAPI) {
             break;
           }
           lane.phase = `repairing (${attempt + 1}/${REPAIR_LIMIT})`;
-          await runWorker(worker, base, ctx, signal, `Integration checkpoint: ${result.checkpoint}\n${result.reason}`);
+          await runWorker(worker, base, ctx, signal, plan.generated, `Integration checkpoint: ${result.checkpoint}\n${result.reason}`);
           if (!worker.tip) worker.reason = `${result.reason}\nRepair stopped: ${worker.reason}`;
         }
         summary = `Not applied: ${worker.reason ?? "no eligible commit"}`;
@@ -312,11 +351,18 @@ export default function (pi: ExtensionAPI) {
           for (const assigned of queue) {
             if (run.stop || signal.aborted || (limit !== undefined && dispatched >= limit)) break;
             if (!eligible(assigned)) continue;
-            lane.remaining--;
             lane.current = assigned.id;
-            dispatched++;
-            await runAssignment({ ...assigned, agent }, head, lane);
-            lane.current = undefined;
+            const locked = plan.persistent && await reserve(assigned, lane);
+            if (plan.persistent && !locked) break;
+            try {
+              if (run.stop || signal.aborted) break;
+              lane.remaining--;
+              dispatched++;
+              await runAssignment({ ...assigned, agent }, head, lane);
+            } finally {
+              if (locked) reserved.delete(assigned);
+              lane.current = undefined;
+            }
             lane.phase = "ready";
           }
         } catch (error) {

@@ -40,12 +40,18 @@ Commit one file for each agent, such as `.pi/agent-queues/agent-01.json`:
 ```
 
 Each assignment ID is unique. `paths` is an optional allowlist for the worker's
-committed changes. `hold` is an optional reason to skip an assignment. Checks
+committed changes. Version 2 reserves these paths from dispatch through
+integration or failure. A directory overlaps each path under it. An assignment
+without `paths` runs alone. `hold` is an optional reason to skip an assignment. Checks
 receive argument arrays, not shell strings. They must run in a fresh worktree
 without modifying tracked files or creating untracked output that Git does not
 ignore. An optional `cleanup` list runs commands in the integration worktree
 before removal. Use it to remove only disposable check output that the checks
-created there. Use only trusted plans. Checks and workers run with the same
+created there. If the plan supplies `prepare` commands, list their output files
+in `generated`. The coordinator runs these commands after staging a contribution
+and before checking it. Workers cannot commit those output files.
+
+Use only trusted plans. Checks and workers run with the same
 permissions as Pi-Bolt. Worktrees separate Git changes, not permissions.
 
 | Command | Behavior |
