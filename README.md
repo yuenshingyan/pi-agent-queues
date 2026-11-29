@@ -7,17 +7,14 @@ agents from submitting contributions.
 
 ## Try it
 
-From a Git project, start Pi-Bolt with the extension:
+Install the extension from GitHub:
 
 ```sh
-pi-bolt -e ~/vscode/pi-package/pi-agent-queues/extensions/queues.ts
+pi-bolt install git:github.com/yuenshingyan/pi-agent-queues
 ```
 
-To install it from a local path instead:
-
-```sh
-pi-bolt install ~/vscode/pi-package/pi-agent-queues
-```
+To try a local clone without installing it, start Pi-Bolt from your project
+with `pi-bolt -e /path/to/pi-agent-queues/extensions/queues.ts`.
 
 Commit `.pi/agent-queues.json` on a clean task branch, not `main` or `master`.
 Replace the example assignments and checks with your project's own:
