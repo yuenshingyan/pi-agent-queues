@@ -1,4 +1,4 @@
-import { mkdtemp, rmdir, statfs } from "node:fs/promises";
+import { mkdtemp, rmdir, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -6,13 +6,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const PLAN = ".pi/agent-queues.json";
+const QUEUE_DIR = ".pi/agent-queues/";
+const queuePath = (agent: string) => `${QUEUE_DIR}${agent}.json`;
 const WORKER_LIMIT = 10;
 const REPAIR_LIMIT = 2;
 
-type Assignment = { id: string; instructions: string; hold?: string; paths?: string[] };
-type Plan = { agents: Record<string, Assignment[]>; checks: string[][] };
+type Outcome = { state: "applied"; commit: string } |
+  { state: "blocked" | "failed"; reason: string; worktree?: string };
+type Assignment = { id: string; instructions: string; hold?: string; paths?: string[]; result?: Outcome };
+type Plan = { agents: Record<string, Assignment[]>; checks: string[][]; cleanup: string[][]; persistent: boolean };
 type Task = Assignment & { agent: string };
-type Worker = { task: Task; path: string; tip?: string; reason?: string };
+type Worker = { task: Task; path: string; tip?: string; reason?: string; blocked?: boolean };
 type Lane = { current?: string; phase: string; remaining: number; applied: number; setAside: number };
 type Run = { stop: boolean; abort: AbortController; lanes: Map<string, Lane>; job?: Promise<void> };
 
@@ -20,14 +24,32 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const short = (sha: string) => sha.slice(0, 8);
 const failure = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-function parsePlan(text: string): Plan {
+const eligible = (item: Assignment) => !item.hold && !item.result;
+
+function validOutcome(value: Outcome) {
+  if (value?.state === "applied") return typeof value.commit === "string" && /^[a-f0-9]{40,64}$/.test(value.commit);
+  return (value?.state === "blocked" || value?.state === "failed") && typeof value.reason === "string" &&
+    !!value.reason.trim() && (value.worktree === undefined || typeof value.worktree === "string");
+}
+
+async function parsePlan(text: string, readQueue: (agent: string) => Promise<string>): Promise<Plan> {
   const plan = JSON.parse(text);
-  const agents = plan?.agents;
+  const persistent = plan?.version === 2;
+  let agents = plan?.agents;
   const checks = plan?.checks;
-  if (plan?.version !== 1 || !agents || typeof agents !== "object" || Array.isArray(agents) ||
+  const cleanup = plan?.cleanup ?? [];
+  const validCommands = (commands: unknown): commands is string[][] => Array.isArray(commands) &&
+    commands.every((command) => Array.isArray(command) && !!command[0] &&
+      command.every((arg) => typeof arg === "string" && !arg.includes("\0")));
+  if (persistent) {
+    if (!Array.isArray(agents) || agents.length < 1 || agents.length > WORKER_LIMIT ||
+        agents.some((agent) => typeof agent !== "string" || !identifier.test(agent)) ||
+        new Set(agents).size !== agents.length) throw new Error("Expected one to ten unique agent IDs.");
+    agents = Object.fromEntries(await Promise.all(agents.map(async (agent: string) => [agent, JSON.parse(await readQueue(agent))])));
+  }
+  if ((!persistent && plan?.version !== 1) || !agents || typeof agents !== "object" || Array.isArray(agents) ||
       Object.keys(agents).length < 1 || Object.keys(agents).length > WORKER_LIMIT ||
-      !Array.isArray(checks) || !checks.length || checks.some((check) => !Array.isArray(check) ||
-        !check[0] || check.some((arg) => typeof arg !== "string" || arg.includes("\0")))) {
+      !validCommands(checks) || !checks.length || !validCommands(cleanup)) {
     throw new Error("Expected version 1, one to ten agent queues, and nonempty check commands.");
   }
   const ids = new Set<string>();
@@ -36,6 +58,7 @@ function parsePlan(text: string): Plan {
     for (const item of queue) {
       if (typeof item?.id !== "string" || !identifier.test(item.id) || ids.has(item.id) ||
           typeof item.instructions !== "string" || !item.instructions.trim() ||
+          (item.result !== undefined && (!persistent || !validOutcome(item.result))) ||
           (item.hold !== undefined && (typeof item.hold !== "string" || !item.hold.trim())) ||
           (item.paths !== undefined && (!Array.isArray(item.paths) || !item.paths.length ||
             item.paths.some((path: unknown) => typeof path !== "string" || !path ||
@@ -46,7 +69,7 @@ function parsePlan(text: string): Plan {
       ids.add(item.id);
     }
   }
-  return { agents, checks };
+  return { agents, checks, cleanup, persistent };
 }
 
 function prompt(task: Task): string {
@@ -56,7 +79,7 @@ function prompt(task: Task): string {
     "Read the project instructions. Work only in your assigned worktree.",
     ...(task.paths ? [`Change only these files or directories: ${task.paths.join(", ")}.`] : []),
     "Do not change the queue plan, create more workers, push, or merge.",
-    "Commit substantive work locally. If blocked, report why without creating a placeholder commit.",
+    "Commit the implementation locally. If blocked, write a final line that starts with BLOCKED: and states the blocker. Do not commit a placeholder.",
     "The coordinator runs the shared checks. Do not start a background service.",
   ].join("\n");
 }
@@ -91,6 +114,7 @@ export default function (pi: ExtensionAPI) {
     const previousTip = worker.tip;
     worker.tip = undefined;
     worker.reason = undefined;
+    worker.blocked = false;
     try {
       const result = await exec(worker.path, "pi-bolt", [
         "-p", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
@@ -100,14 +124,18 @@ export default function (pi: ExtensionAPI) {
       ], 20 * 60_000, signal);
       const tip = await git(worker.path, "rev-parse", "HEAD");
       if (result.code !== 0) throw new Error(`worker exited with code ${result.code}`);
-      if (tip === base || tip === previousTip) throw new Error(result.stdout.trim().slice(-350) || "no new implementation commit");
       if (await git(worker.path, "status", "--porcelain")) throw new Error("worker left uncommitted files");
+      if (tip === base || tip === previousTip) {
+        const blocker = result.stdout.trim().split(/\r?\n/).at(-1)?.match(/^BLOCKED:\s*(\S.*)$/)?.[1];
+        worker.blocked = !repair && !!blocker;
+        throw new Error((blocker ?? result.stdout.trim()).slice(-1000) || "no new implementation commit");
+      }
       await git(worker.path, "merge-base", "--is-ancestor", base, tip);
       await git(worker.path, "diff", "--check", base, tip);
       const files = (await checked(worker.path, "git", ["diff", "--no-renames", "--name-only", "-z", base, tip])).split("\0").filter(Boolean);
       if (!files.length) throw new Error("No files changed.");
       for (const file of files) {
-        if (file === PLAN || (worker.task.paths && !worker.task.paths.some((path) =>
+        if (file === PLAN || file === QUEUE_DIR.slice(0, -1) || file.startsWith(QUEUE_DIR) || (worker.task.paths && !worker.task.paths.some((path) =>
           file === path || file.startsWith(path.replace(/\/$/, "") + "/")))) {
           throw new Error(`Worker changed a file outside the assignment: ${file}`);
         }
@@ -124,7 +152,17 @@ export default function (pi: ExtensionAPI) {
     for (const [command, ...args] of checks) await checked(path, command, args, 8 * 60_000, signal);
   }
 
-  async function stage(path: string, worker: Worker, tip: string, checks: string[][], signal: AbortSignal) {
+  async function record(path: string, task: Task, outcome: Outcome) {
+    const file = queuePath(task.agent);
+    const queue: Assignment[] = JSON.parse(await git(path, "show", `HEAD:${file}`));
+    const item = queue.find((entry) => entry.id === task.id);
+    if (!item || !eligible(item)) throw new Error(`Cannot record result for ${task.agent} / ${task.id}.`);
+    item.result = outcome;
+    await writeFile(join(path, file), JSON.stringify(queue, null, 2) + "\n");
+    await git(path, "add", "--", file);
+  }
+
+  async function stage(path: string, worker: Worker, tip: string, plan: Plan, signal: AbortSignal) {
     signal.throwIfAborted();
     const merge = await exec(path, "git", ["merge", "--no-ff", "--no-commit", tip]);
     if ((await exec(path, "git", ["rev-parse", "--verify", "MERGE_HEAD"])).code !== 0) {
@@ -135,8 +173,14 @@ export default function (pi: ExtensionAPI) {
     }
     try {
       if (merge.code !== 0) throw new Error(`Integration conflict: ${await git(path, "diff", "--name-only", "--diff-filter=U")}`);
-      await verify(path, checks, signal);
+      const tree = await git(path, "write-tree");
+      await verify(path, plan.checks, signal);
+      if (await git(path, "write-tree") !== tree || await git(path, "diff", "--name-only") ||
+          await git(path, "ls-files", "--others", "--exclude-standard")) {
+        throw new Error("Integration checks changed the checkout.");
+      }
       signal.throwIfAborted();
+      if (plan.persistent) await record(path, worker.task, { state: "applied", commit: tip });
     } catch (error) {
       await git(path, "merge", "--abort");
       signal.throwIfAborted();
@@ -171,7 +215,8 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    function integrate(worker: Worker, tip: string, attempt: number) {
+    function integrate(worker: Worker, attempt: number, step:
+      { tip: string } | { outcome: Outcome }) {
       const next = tail.then(async () => {
         signal.throwIfAborted();
         await checkCheckout(root, branch, head);
@@ -179,9 +224,17 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus("queue-run", `Checking ${worker.task.agent} / ${worker.task.id} (${attempt + 1}/${REPAIR_LIMIT + 1}); ${running} queues active`);
         const lane = run.lanes.get(worker.task.agent)!;
         lane.phase = "checking";
-        const result = await stage(integration, worker, tip, plan.checks, signal);
-        if (!result.tip) return { checkpoint, reason: result.reason };
-        await git(integration, "diff", "--check", checkpoint, result.tip);
+        let tip: string;
+        if ("outcome" in step) {
+          await record(integration, worker.task, step.outcome);
+          await git(integration, "commit", "-m", `chore: record ${worker.task.id} queue result`);
+          tip = await git(integration, "rev-parse", "HEAD");
+        } else {
+          const result = await stage(integration, worker, step.tip, plan, signal);
+          if (!result.tip) return { checkpoint, reason: result.reason };
+          tip = result.tip;
+        }
+        await git(integration, "diff", "--check", checkpoint, tip);
         if (await git(integration, "status", "--porcelain")) throw new Error("Integration checks changed the checkout.");
         // The integration commit is already checked. Keep it while the user is chatting.
         while (!ctx.isIdle() || ctx.hasPendingMessages()) {
@@ -191,8 +244,8 @@ export default function (pi: ExtensionAPI) {
         }
         await checkCheckout(root, branch, checkpoint);
         signal.throwIfAborted();
-        await git(root, "merge", "--ff-only", result.tip);
-        head = result.tip;
+        await git(root, "merge", "--ff-only", tip);
+        head = tip;
         return { tip: head };
       });
       // Release the integration queue before a lane starts a repair.
@@ -212,7 +265,7 @@ export default function (pi: ExtensionAPI) {
         for (let attempt = 0; worker.tip && attempt <= REPAIR_LIMIT; attempt++) {
           signal.throwIfAborted();
           lane.phase = "waiting for checks";
-          const result = await integrate(worker, worker.tip, attempt);
+          const result = await integrate(worker, attempt, { tip: worker.tip });
           if (result.tip) {
             applied = true;
             summary = `Applied ${short(result.tip)}. Configured checks passed.`;
@@ -235,6 +288,13 @@ export default function (pi: ExtensionAPI) {
         const canRemove = applied || await git(path, "rev-parse", "HEAD").catch(() => "") === base;
         const removed = canRemove && (await exec(root, "git", ["worktree", "remove", path])).code === 0;
         report(ctx, `${task.agent} / ${task.id}\n${summary}${removed ? "" : `\nPreserved worktree: ${path}`}`);
+        if (plan.persistent && !applied && !signal.aborted && summary.startsWith("Not applied:")) {
+          await integrate(worker, 0, { outcome: {
+            state: worker.blocked ? "blocked" : "failed",
+            reason: worker.reason ?? "No eligible commit.",
+            ...(!removed ? { worktree: path } : {}),
+          } });
+        }
       }
     }
 
@@ -251,7 +311,7 @@ export default function (pi: ExtensionAPI) {
           let dispatched = 0;
           for (const assigned of queue) {
             if (run.stop || signal.aborted || (limit !== undefined && dispatched >= limit)) break;
-            if (assigned.hold) continue;
+            if (!eligible(assigned)) continue;
             lane.remaining--;
             lane.current = assigned.id;
             dispatched++;
@@ -270,6 +330,10 @@ export default function (pi: ExtensionAPI) {
       if (fatal) throw fatal;
     } finally {
       if (hasIntegration) {
+        for (const [command, ...args] of plan.cleanup) {
+          try { await checked(integration, command, args, 60_000); }
+          catch (error) { ctx.ui.notify(`Queue cleanup failed: ${failure(error)}`, "warning"); }
+        }
         const isApplied = await git(integration, "rev-parse", "HEAD").catch(() => "") === head;
         if (!isApplied || (await exec(root, "git", ["worktree", "remove", integration])).code !== 0) {
           report(ctx, `Preserved integration worktree: ${integration}`);
@@ -286,12 +350,16 @@ export default function (pi: ExtensionAPI) {
       if (!branch || branch === "main" || branch === "master") throw new Error("Switch to a task branch first.");
       const head = await git(root, "rev-parse", "HEAD");
       await checkCheckout(root, branch, head);
-      const plan = parsePlan(await git(root, "show", `${head}:${PLAN}`));
+      const plan = await parsePlan(await git(root, "show", `${head}:${PLAN}`),
+        (agent) => git(root, "show", `${head}:${queuePath(agent)}`));
       for (const [id, assignments] of Object.entries(plan.agents)) {
-        run.lanes.set(id, { phase: "waiting for base checks", remaining: assignments.filter((item) => !item.hold).length, applied: 0, setAside: 0 });
+        run.lanes.set(id, { phase: "waiting for base checks", remaining: assignments.filter(eligible).length, applied: 0, setAside: 0 });
       }
-      const held = Object.values(plan.agents).flat().filter((entry) => entry.hold);
-      if (held.length) report(ctx, `Not dispatched: ${held.map((entry) => `${entry.id}: ${entry.hold}`).join("; ")}`);
+      if (![...run.lanes.values()].some((lane) => lane.remaining)) {
+        for (const lane of run.lanes.values()) lane.phase = "finished";
+        ctx.ui.notify("No eligible assignments. Review held assignments and recorded results in the queue plan.");
+        return;
+      }
       await runQueues(root, branch, head, plan, limit, run, ctx);
     } catch (error) {
       for (const lane of run.lanes.values()) {
