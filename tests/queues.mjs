@@ -26,6 +26,10 @@ function latch() {
 test('agents advance independently while one integration queue checks their commits', {timeout: 20_000}, async () => {
   const root = await mkdtemp(join(tmpdir(), 'queue-test-'));
   const retained = [];
+  const logs = new Set();
+  const collectLogs = text => {
+    for (const match of text.matchAll(/^Check log: ([^\n]+)/gm)) logs.add(match[1]);
+  };
   try {
     await git(root, 'init', '-b', 'review/fixture');
     await git(root, 'config', 'user.name', 'Fixture');
@@ -62,6 +66,7 @@ test('agents advance independently while one integration queue checks their comm
     const error = stderr => ({code: 1, stdout: '', stderr});
     function report(text) {
       reports.push(text);
+      collectLogs(text);
       for (const match of text.matchAll(/Preserved (?:integration )?worktree: ([^\n]+)/g)) retained.push(match[1]);
     }
     extension({
@@ -79,7 +84,11 @@ test('agents advance independently while one integration queue checks their comm
           checking = true;
           try {
             const staged = (await git(cwd, 'diff', '--cached', '--name-only')).split('\n');
-            if (staged.includes('src/Broken.rs')) return error('persistent failure');
+            if (staged.includes('src/Broken.rs')) return {
+              code: 101,
+              stdout: `full output header\n${'earlier output\n'.repeat(200)}assertion failed: expected 42\n`,
+              stderr: 'test command failed\n',
+            };
             if (staged.includes('src/Outline.rs') && await readFile(join(cwd, 'src/Outline.rs'), 'utf8') === 'bad\n') {
               return error('Outline failure');
             }
@@ -90,7 +99,10 @@ test('agents advance independently while one integration queue checks their comm
         if (cmd !== 'pi-bolt') return ok;
         const component = basename(cwd).slice(9);
         const attempt = attempts[component] = (attempts[component] ?? 0) + 1;
-        if (attempt > 1) diagnostics.push(args.at(-1));
+        if (attempt > 1) {
+          diagnostics.push(args.at(-1));
+          collectLogs(args.at(-1));
+        }
         if (component === 'Blocked') return {...ok, stdout: 'BLOCKED: Requires an approved API change.\n'};
         if (component.startsWith('Shared')) {
           const file = join(cwd, 'shared/data');
@@ -166,6 +178,10 @@ test('agents advance independently while one integration queue checks their comm
     const [broken] = await outcomes('agent-04');
     assert.equal(broken.result.state, 'failed');
     assert.ok(retained.includes(broken.result.worktree));
+    assert.match(broken.result.reason, /stdout \(tail\):[\s\S]*assertion failed: expected 42[\s\S]*stderr:\ntest command failed/);
+    const log = broken.result.reason.match(/^Check log: (.+)$/m)[1];
+    assert.match(await readFile(log, 'utf8'), /Exit code: 101[\s\S]*--- stdout ---\nfull output header[\s\S]*--- stderr ---\ntest command failed/);
+    assert.ok(diagnostics.some(prompt => prompt.includes('assertion failed: expected 42') && prompt.includes('Check log: ')));
     const [blocked, crossQueue] = await outcomes('agent-05');
     assert.deepEqual(blocked.result, {state: 'blocked', reason: 'Requires an approved API change.'});
     assert.equal(crossQueue.result.state, 'failed');
@@ -189,6 +205,7 @@ test('agents advance independently while one integration queue checks their comm
     assert.match(reports.at(-1), /No eligible assignments/);
     assert.equal(await git(root, 'rev-parse', 'HEAD'), before);
   } finally {
+    for (const log of logs) await rm(dirname(log), {recursive: true, force: true});
     for (const path of retained) {
       await execute(root, 'git', ['worktree', 'remove', path]);
       await rmdir(dirname(path)).catch(() => {});

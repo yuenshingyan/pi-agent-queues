@@ -105,11 +105,24 @@ export default function (pi: ExtensionAPI) {
     return pi.exec(command, args, { cwd, timeout, signal, maxBuffer: 2 * 1024 * 1024 });
   }
 
-  async function checked(cwd: string, command: string, args: string[], timeout?: number, signal?: AbortSignal) {
+  async function checked(cwd: string, command: string, args: string[], timeout?: number, signal?: AbortSignal,
+    saveLog = false) {
     const result = await exec(cwd, command, args, timeout, signal);
     if (result.code !== 0) {
-      const detail = (result.stderr.trim() || result.stdout.trim()).slice(-1500);
-      throw new Error(`${command} ${args[0] ?? ""} failed${detail ? `: ${detail}` : "."}`);
+      const output = [["stdout", result.stdout], ["stderr", result.stderr]] as const;
+      const detail = output.filter(([, text]) => text.trim()).map(([stream, text]) =>
+        `${stream}${text.trim().length > 1800 ? " (tail)" : ""}:\n${text.trim().slice(-1800)}`).join("\n");
+      let logNote = "";
+      if (saveLog) try {
+        const logDir = await mkdtemp(join(tmpdir(), "pi-agent-queues-log-"));
+        const log = join(logDir, "check.log");
+        await writeFile(log, `Exit code: ${result.code}\n\n${output.map(([stream, text]) =>
+          `--- ${stream} ---\n${text}`).join("\n")}`, { mode: 0o600 });
+        logNote = `\nCheck log: ${log}`;
+      } catch (error) {
+        logNote = `\nCould not save the check log: ${failure(error)}`;
+      }
+      throw new Error(`${command} ${args[0] ?? ""} failed (exit ${result.code}).${detail ? `\n${detail}` : ""}${logNote}`);
     }
     return result.stdout;
   }
@@ -163,7 +176,7 @@ export default function (pi: ExtensionAPI) {
   async function verify(path: string, checks: string[][], signal: AbortSignal) {
     signal.throwIfAborted();
     await git(path, "diff", "--cached", "--check");
-    for (const [command, ...args] of checks) await checked(path, command, args, 8 * 60_000, signal);
+    for (const [command, ...args] of checks) await checked(path, command, args, 8 * 60_000, signal, true);
   }
 
   async function record(path: string, task: Task, outcome: Outcome) {
@@ -189,7 +202,7 @@ export default function (pi: ExtensionAPI) {
       if (merge.code !== 0) throw new Error(`Integration conflict: ${await git(path, "diff", "--name-only", "--diff-filter=U")}`);
       if (plan.prepare.length) {
         const staged = await git(path, "write-tree");
-        for (const [command, ...args] of plan.prepare) await checked(path, command, args, 60_000, signal);
+        for (const [command, ...args] of plan.prepare) await checked(path, command, args, 60_000, signal, true);
         const altered = (await Promise.all([
           checked(path, "git", ["diff", "--name-only", "--no-renames", "-z"]),
           checked(path, "git", ["ls-files", "--others", "--exclude-standard", "-z"]),
@@ -377,7 +390,7 @@ export default function (pi: ExtensionAPI) {
     } finally {
       if (hasIntegration) {
         for (const [command, ...args] of plan.cleanup) {
-          try { await checked(integration, command, args, 60_000); }
+          try { await checked(integration, command, args, 60_000, undefined, true); }
           catch (error) { ctx.ui.notify(`Queue cleanup failed: ${failure(error)}`, "warning"); }
         }
         const isApplied = await git(integration, "rev-parse", "HEAD").catch(() => "") === head;

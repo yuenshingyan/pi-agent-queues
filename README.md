@@ -67,7 +67,9 @@ permissions as Pi-Bolt. Worktrees separate Git changes, not permissions.
 | `/queue-stop` | Let active assignments finish without starting new ones. |
 
 The coordinator checks the starting commit first. It then checks contributions
-against the latest passing integration commit. On failure, the owning agent
+against the latest passing integration commit. Failed checks report both output
+streams and link to a private temporary log with the captured output. The logs
+stay outside the Git checkout. On failure, the owning agent
 gets the diagnostic and up to two repair attempts. Passing contributions are
 fast-forwarded onto the task branch. If a chat turn is active, application
 waits until the session is idle. An external checkout change stops the run.
