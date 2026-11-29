@@ -1,0 +1,17 @@
+{
+  "name": "pi-agent-queues",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent Pi-Bolt agent queues with serial Git integration",
+  "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["extensions/queues.ts"]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.mjs"
+  }
+}
