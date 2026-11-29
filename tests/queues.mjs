@@ -30,19 +30,28 @@ test('agents advance independently while one integration queue checks their comm
     await git(root, 'init', '-b', 'review/fixture');
     await git(root, 'config', 'user.name', 'Fixture');
     await git(root, 'config', 'user.email', 'fixture@example.invalid');
-    await mkdir(join(root, '.pi'));
-    const groups = [['Outline'], ['Toast', 'NextToast', 'OverLimit'], ['Slow'], ['Broken', 'AfterBroken']];
+    await mkdir(join(root, '.pi/agent-queues'), {recursive: true});
+    const groups = [['Outline'], ['Toast', 'NextToast', 'OverLimit'], ['Slow'], ['Broken', 'AfterBroken'], ['Blocked', 'CrossQueue']];
     const agents = Object.fromEntries(Array.from({length: 10}, (_, index) => [
       `agent-${String(index + 1).padStart(2, '0')}`,
       (groups[index] ?? []).map(id => ({id, instructions: 'Implement fixture', paths: [`src/${id}.rs`]})),
     ]));
+    agents['agent-06'].push({id: 'Held', instructions: 'Do not dispatch', hold: 'Needs approval'});
+    agents['agent-07'].push({id: 'SharedA', instructions: 'Edit the shared file', paths: ['shared/']});
+    agents['agent-08'].push({id: 'SharedB', instructions: 'Edit the shared file', paths: ['shared/data']});
+    for (const [agent, tasks] of Object.entries(agents)) {
+      await writeFile(join(root, `.pi/agent-queues/${agent}.json`), JSON.stringify(tasks));
+    }
+    const outcomes = async agent => JSON.parse(await readFile(join(root, `.pi/agent-queues/${agent}.json`), 'utf8'));
     await writeFile(join(root, '.pi/agent-queues.json'), JSON.stringify({
-      version: 1, checks: [['check-fixture']], agents,
+      version: 2, checks: [['check-fixture']], agents: Object.keys(agents),
+      prepare: [['prepare-fixture']], generated: ['derived.txt'],
     }));
     await git(root, 'add', '.');
     await git(root, 'commit', '-m', 'fixture');
 
-    const repair = latch(), advance = latch(), done = latch();
+    const repair = latch(), advance = latch();
+    let done = latch();
     const commands = new Map(), attempts = {}, reports = [], diagnostics = [];
     let checking = false;
     let fastBase;
@@ -60,6 +69,11 @@ test('agents advance independently while one integration queue checks their comm
       sendMessage: message => report(message.content),
       async exec(cmd, args, {cwd}) {
         if (cmd === 'git') return execute(cwd, cmd, args);
+        if (cmd === 'prepare-fixture') {
+          const files = await git(cwd, 'ls-files', 'src', 'shared');
+          await writeFile(join(cwd, 'derived.txt'), `${files}\n`);
+          return ok;
+        }
         if (cmd === 'check-fixture') {
           assert.equal(checking, false, 'only one check may use the integration worktree');
           checking = true;
@@ -77,6 +91,25 @@ test('agents advance independently while one integration queue checks their comm
         const component = basename(cwd).slice(9);
         const attempt = attempts[component] = (attempts[component] ?? 0) + 1;
         if (attempt > 1) diagnostics.push(args.at(-1));
+        if (component === 'Blocked') return {...ok, stdout: 'BLOCKED: Requires an approved API change.\n'};
+        if (component.startsWith('Shared')) {
+          const file = join(cwd, 'shared/data');
+          const existing = await readFile(file, 'utf8').catch(error => {
+            if (error.code === 'ENOENT') return '';
+            throw error;
+          });
+          await mkdir(dirname(file), {recursive: true});
+          await writeFile(file, existing + `${component}\n`);
+          await git(cwd, 'add', 'shared/data');
+          await git(cwd, 'commit', '-m', component);
+          return ok;
+        }
+        if (component === 'CrossQueue') {
+          await writeFile(join(cwd, '.pi/agent-queues/agent-01.json'), '[]\n');
+          await git(cwd, 'add', '.pi/agent-queues/agent-01.json');
+          await git(cwd, 'commit', '-m', 'edit another queue');
+          return ok;
+        }
         if (component === 'Slow') await advance.wait;
         if (component === 'Toast') await repair.wait;
         if (component === 'Outline' && attempt === 2) {
@@ -120,9 +153,41 @@ test('agents advance independently while one integration queue checks their comm
     assert.equal(attempts.Outline, 2, transcript);
     assert.equal(attempts.Broken, 3, transcript);
     assert.equal(attempts.OverLimit, undefined);
+    assert.equal(attempts.SharedA, 1);
+    assert.equal(attempts.SharedB, 1);
+    assert.deepEqual((await readFile(join(root, 'shared/data'), 'utf8')).trim().split('\n').sort(), ['SharedA', 'SharedB']);
+    assert.match(await readFile(join(root, 'derived.txt'), 'utf8'), /shared\/data[\s\S]*src\/Toast.rs/);
     assert.ok(diagnostics.some(prompt => prompt.includes('Outline failure')));
     assert.match(transcript, /Broken\nNot applied: Check still fails after 2 repair attempts/);
     assert.equal(await git(root, 'ls-tree', '--name-only', 'HEAD:src'), 'AfterBroken.rs\nNextToast.rs\nOutline.rs\nSlow.rs\nToast.rs');
+    const [outline] = await outcomes('agent-01');
+    assert.equal(outline.result.state, 'applied');
+    await git(root, 'merge-base', '--is-ancestor', outline.result.commit, 'HEAD');
+    const [broken] = await outcomes('agent-04');
+    assert.equal(broken.result.state, 'failed');
+    assert.ok(retained.includes(broken.result.worktree));
+    const [blocked, crossQueue] = await outcomes('agent-05');
+    assert.deepEqual(blocked.result, {state: 'blocked', reason: 'Requires an approved API change.'});
+    assert.equal(crossQueue.result.state, 'failed');
+    assert.match(crossQueue.result.reason, /outside the assignment: \.pi\/agent-queues\/agent-01\.json/);
+    assert.equal(await git(root, 'status', '--porcelain'), '');
+
+    done = latch();
+    await commands.get('queue-run')('', ctx);
+    await done.wait;
+    assert.equal(attempts.OverLimit, 1);
+    assert.equal(attempts.Outline, 2);
+    assert.equal(attempts.Broken, 3);
+    assert.equal(attempts.Blocked, 1);
+    assert.equal(attempts.CrossQueue, 1);
+    assert.equal(attempts.Held, undefined);
+    assert.equal((await outcomes('agent-06'))[0].hold, 'Needs approval');
+    const before = await git(root, 'rev-parse', 'HEAD');
+    done = latch();
+    await commands.get('queue-run')('', ctx);
+    await done.wait;
+    assert.match(reports.at(-1), /No eligible assignments/);
+    assert.equal(await git(root, 'rev-parse', 'HEAD'), before);
   } finally {
     for (const path of retained) {
       await execute(root, 'git', ['worktree', 'remove', path]);
