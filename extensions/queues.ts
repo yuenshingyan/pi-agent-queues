@@ -11,15 +11,20 @@ const queuePath = (agent: string) => `${QUEUE_DIR}${agent}.json`;
 const WORKER_LIMIT = 10;
 const REPAIR_LIMIT = 2;
 const CHECK_LIMIT = 4;
+const BATCH_WINDOW_MS = 250;
 
 type Outcome = { state: "applied"; commit: string } |
   { state: "blocked" | "failed"; reason: string; worktree?: string };
 type Assignment = { id: string; instructions: string; hold?: string; paths?: string[]; result?: Outcome };
 type Plan = { agents: Record<string, Assignment[]>; checks: string[][]; cleanup: string[][];
-  prepare: string[][]; generated: string[]; persistent: boolean; checkConcurrency: number };
+  prepare: string[][]; generated: string[]; persistent: boolean; checkConcurrency: number;
+  integrationBatchSize: number };
 type CheckSlot = { path: string; tip?: string; busy: boolean };
 type Task = Assignment & { agent: string };
 type Worker = { task: Task; path: string; tip?: string; reason?: string; blocked?: boolean };
+type Contribution = { worker: Worker; tip: string; attempt: number };
+type CheckResult = { tip?: string; reason?: string; checkpoint: string };
+type Submission = Contribution & { resolve: (result: CheckResult) => void; reject: (error: unknown) => void };
 type Lane = { current?: string; phase: string; remaining: number; applied: number; setAside: number };
 type Run = { stop: boolean; abort: AbortController; lanes: Map<string, Lane>; job?: Promise<void> };
 
@@ -51,6 +56,10 @@ async function parsePlan(text: string, readQueue: (agent: string) => Promise<str
   const prepare = plan?.prepare ?? [];
   const generated = plan?.generated ?? [];
   const checkConcurrency = plan?.checkConcurrency ?? 1;
+  const integrationBatchSize = plan?.integrationBatchSize ?? 1;
+  if (!Number.isInteger(integrationBatchSize) || integrationBatchSize < 1 || integrationBatchSize > CHECK_LIMIT) {
+    throw new Error(`integrationBatchSize must be an integer from 1 to ${CHECK_LIMIT}.`);
+  }
   if (!Number.isInteger(checkConcurrency) || checkConcurrency < 1 || checkConcurrency > CHECK_LIMIT) {
     throw new Error(`checkConcurrency must be an integer from 1 to ${CHECK_LIMIT}.`);
   }
@@ -88,7 +97,7 @@ async function parsePlan(text: string, readQueue: (agent: string) => Promise<str
       ids.add(item.id);
     }
   }
-  return { agents, checks, cleanup, prepare, generated, persistent, checkConcurrency };
+  return { agents, checks, cleanup, prepare, generated, persistent, checkConcurrency, integrationBatchSize };
 }
 
 function prompt(task: Task): string {
@@ -195,14 +204,20 @@ export default function (pi: ExtensionAPI) {
     await git(path, "add", "--", file);
   }
 
-  async function stage(path: string, worker: Worker, tip: string, plan: Plan, signal: AbortSignal) {
+  async function stage(path: string, contributions: Contribution[], plan: Plan, signal: AbortSignal) {
     signal.throwIfAborted();
-    const merge = await exec(path, "git", ["merge", "--no-ff", "--no-commit", tip]);
+    const ids = contributions.map(({ worker }) => worker.task.id).join(", ");
+    const tips = contributions.map(({ tip }) => tip);
+    const merge = await exec(path, "git", ["merge", "--no-ff", "--no-commit", ...tips]);
     if ((await exec(path, "git", ["rev-parse", "--verify", "MERGE_HEAD"])).code !== 0) {
-      if ((await exec(path, "git", ["merge-base", "--is-ancestor", tip, "HEAD"])).code === 0) {
+      if (contributions.length > 1 && merge.code !== 0 && !(await git(path, "status", "--porcelain"))) {
+        // Octopus merges can refuse a conflict without leaving a merge in progress.
+        return { reason: `Could not stage batch ${ids}: ${merge.stderr.trim() || merge.stdout.trim()}` };
+      }
+      if (tips.length === 1 && (await exec(path, "git", ["merge-base", "--is-ancestor", tips[0], "HEAD"])).code === 0) {
         return { reason: "The contribution is already in the integration history." };
       }
-      throw new Error(`Could not stage ${worker.task.id}: ${merge.stderr.trim()}`);
+      throw new Error(`Could not stage ${ids}: ${merge.stderr.trim()}`);
     }
     try {
       if (merge.code !== 0) throw new Error(`Integration conflict: ${await git(path, "diff", "--name-only", "--diff-filter=U")}`);
@@ -225,13 +240,15 @@ export default function (pi: ExtensionAPI) {
         throw new Error("Integration checks changed the checkout.");
       }
       signal.throwIfAborted();
-      if (plan.persistent) await record(path, worker.task, { state: "applied", commit: tip });
+      if (plan.persistent) {
+        for (const { worker, tip } of contributions) await record(path, worker.task, { state: "applied", commit: tip });
+      }
     } catch (error) {
       await git(path, "merge", "--abort");
       signal.throwIfAborted();
       return { reason: failure(error) };
     }
-    await git(path, "commit", "-m", `chore: integrate ${worker.task.id}`);
+    await git(path, "commit", "-m", `chore: integrate ${ids}`);
     return { tip: await git(path, "rev-parse", "HEAD") };
   }
 
@@ -274,11 +291,11 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    async function withSlot<T>(checkpoint: string, lane: Lane, action: (path: string) => Promise<T>): Promise<T> {
+    async function withSlot<T>(checkpoint: string, lanes: Lane[], action: (path: string) => Promise<T>): Promise<T> {
       signal.throwIfAborted();
       let slot = slots.find((candidate) => !candidate.busy);
       while (!slot) {
-        lane.phase = "waiting for a check slot";
+        for (const lane of lanes) lane.phase = "waiting for a check slot";
         await delay(100, undefined, { signal });
         slot = slots.find((candidate) => !candidate.busy);
       }
@@ -304,57 +321,110 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    function check(worker: Worker, tip: string, attempt: number, checkpoint: string, recheck: boolean) {
-      const lane = run.lanes.get(worker.task.agent)!;
-      return withSlot(checkpoint, lane, async (path) => {
-        lane.phase = recheck ? "rechecking after branch advanced" : "checking";
-        ctx.ui.setStatus("queue-run", `${worker.task.agent} / ${worker.task.id}: ${lane.phase} (${attempt + 1}/${REPAIR_LIMIT + 1})`);
-        const result = await stage(path, worker, tip, plan, signal);
+    const lanesFor = (items: Contribution[]) => items.map(({ worker }) => run.lanes.get(worker.task.agent)!);
+    const labelFor = (items: Contribution[]) => items.length === 1
+      ? `${items[0].worker.task.agent} / ${items[0].worker.task.id}` : `${items.length} contributions`;
+
+    function check(items: Contribution[], checkpoint: string, recheck: boolean): Promise<CheckResult> {
+      const lanes = lanesFor(items);
+      return withSlot(checkpoint, lanes, async (path) => {
+        const phase = recheck ? "rechecking after branch advanced" : items.length > 1 ? "checking batch" : "checking";
+        for (const lane of lanes) lane.phase = phase;
+        const attempt = items.length === 1 ? ` (${items[0].attempt + 1}/${REPAIR_LIMIT + 1})` : "";
+        ctx.ui.setStatus("queue-run", `${labelFor(items)}: ${phase}${attempt}`);
+        const result = await stage(path, items, plan, signal);
         if (result.tip) await git(path, "diff", "--check", checkpoint, result.tip);
         return { ...result, checkpoint };
       });
     }
 
-    async function integrate(worker: Worker, attempt: number, step:
-      { tip: string } | { outcome: Outcome }) {
-      const lane = run.lanes.get(worker.task.agent)!;
-      const checkedResult = "tip" in step && plan.checkConcurrency > 1
-        ? await check(worker, step.tip, attempt, head, false) : undefined;
-      lane.phase = "waiting for integration";
-      const next = tail.then(async () => {
-        signal.throwIfAborted();
-        await checkCheckout(root, branch, head);
-        const checkpoint = head;
-        let tip: string;
-        if ("outcome" in step) {
-          tip = await withSlot(checkpoint, lane, async (path) => {
-            lane.phase = "recording result";
-            await record(path, worker.task, step.outcome);
-            await git(path, "diff", "--cached", "--check");
-            await git(path, "commit", "-m", `chore: record ${worker.task.id} queue result`);
-            return await git(path, "rev-parse", "HEAD");
-          });
-        } else {
-          const result = checkedResult?.checkpoint === checkpoint ? checkedResult
-            : await check(worker, step.tip, attempt, checkpoint, !!checkedResult);
-          if (!result.tip) return result;
-          tip = result.tip;
-        }
-        // The integration commit is already checked. Keep it while the user is chatting.
-        while (!ctx.isIdle() || ctx.hasPendingMessages()) {
-          lane.phase = "waiting for idle session";
-          ctx.ui.setStatus("queue-run", `${worker.task.agent} / ${worker.task.id}: ${lane.phase}`);
-          await delay(500, undefined, { signal });
-        }
-        await checkCheckout(root, branch, checkpoint);
-        signal.throwIfAborted();
-        await git(root, "merge", "--ff-only", tip);
-        head = tip;
-        return { tip: head };
-      });
-      // Release the integration queue before a lane starts a repair.
+    function serialize<T>(apply: () => Promise<T>): Promise<T> {
+      const next = tail.then(apply);
       tail = next.catch(stopRun);
       return next;
+    }
+
+    async function publish(tip: string, checkpoint: string, lanes: Lane[], label: string) {
+      // The commit is already checked. Keep it while the user is chatting.
+      while (!ctx.isIdle() || ctx.hasPendingMessages()) {
+        for (const lane of lanes) lane.phase = "waiting for idle session";
+        ctx.ui.setStatus("queue-run", `${label}: waiting for idle session`);
+        await delay(500, undefined, { signal });
+      }
+      await checkCheckout(root, branch, checkpoint);
+      signal.throwIfAborted();
+      await git(root, "merge", "--ff-only", tip);
+      head = tip;
+    }
+
+    async function applyGroup(items: Submission[], prechecked?: CheckResult): Promise<void> {
+      signal.throwIfAborted();
+      const checkpoint = head;
+      await checkCheckout(root, branch, checkpoint);
+      const result = prechecked?.checkpoint === checkpoint ? prechecked : await check(items, checkpoint, !!prechecked);
+      if (result.tip) await publish(result.tip, checkpoint, lanesFor(items), labelFor(items));
+      else if (items.length > 1) {
+        const middle = Math.floor(items.length / 2);
+        // Test each half against the same or newer checkpoint, never publish a failed batch.
+        await applyGroup(items.slice(0, middle));
+        await applyGroup(items.slice(middle));
+        return;
+      }
+      for (const item of items) item.resolve(result);
+    }
+
+    async function verifyAndApply(items: Submission[]) {
+      try {
+        const prechecked = plan.checkConcurrency > 1 ? await check(items, head, false) : undefined;
+        for (const lane of lanesFor(items)) lane.phase = "waiting for integration";
+        await serialize(() => applyGroup(items, prechecked));
+      } catch (error) {
+        for (const item of items) item.reject(error);
+      }
+    }
+
+    const pending: Submission[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    function flush() {
+      flushTimer = undefined;
+      while (pending.length) {
+        if (!signal.aborted && slots.every((slot) => slot.busy)) {
+          flushTimer = setTimeout(flush, 100);
+          return;
+        }
+        void verifyAndApply(pending.splice(0, plan.integrationBatchSize));
+      }
+    }
+
+    function submit(worker: Worker, tip: string, attempt: number): Promise<CheckResult> {
+      return new Promise((resolve, reject) => {
+        const item = { worker, tip, attempt, resolve, reject };
+        if (plan.integrationBatchSize === 1) {
+          void verifyAndApply([item]);
+          return;
+        }
+        run.lanes.get(worker.task.agent)!.phase = "waiting for verification batch";
+        pending.push(item);
+        flushTimer ??= setTimeout(flush, BATCH_WINDOW_MS);
+      });
+    }
+
+    function recordFailure(worker: Worker, outcome: Outcome): Promise<void> {
+      const lane = run.lanes.get(worker.task.agent)!;
+      lane.phase = "waiting to record result";
+      return serialize(async () => {
+        signal.throwIfAborted();
+        const checkpoint = head;
+        await checkCheckout(root, branch, checkpoint);
+        const tip = await withSlot(checkpoint, [lane], async (path) => {
+          lane.phase = "recording result";
+          await record(path, worker.task, outcome);
+          await git(path, "diff", "--cached", "--check");
+          await git(path, "commit", "-m", `chore: record ${worker.task.id} queue result`);
+          return await git(path, "rev-parse", "HEAD");
+        });
+        await publish(tip, checkpoint, [lane], `${worker.task.agent} / ${worker.task.id}`);
+      });
     }
 
     async function runAssignment(task: Task, base: string, lane: Lane) {
@@ -369,7 +439,7 @@ export default function (pi: ExtensionAPI) {
         for (let attempt = 0; worker.tip && attempt <= REPAIR_LIMIT; attempt++) {
           signal.throwIfAborted();
           lane.phase = "waiting for checks";
-          const result = await integrate(worker, attempt, { tip: worker.tip });
+          const result = await submit(worker, worker.tip, attempt);
           if (result.tip) {
             applied = true;
             summary = `Applied ${short(result.tip)}. Configured checks passed.`;
@@ -393,11 +463,11 @@ export default function (pi: ExtensionAPI) {
         const removed = canRemove && (await exec(root, "git", ["worktree", "remove", path])).code === 0;
         report(ctx, `${task.agent} / ${task.id}\n${summary}${removed ? "" : `\nPreserved worktree: ${path}`}`);
         if (plan.persistent && !applied && !signal.aborted && summary.startsWith("Not applied:")) {
-          await integrate(worker, 0, { outcome: {
+          await recordFailure(worker, {
             state: worker.blocked ? "blocked" : "failed",
             reason: worker.reason ?? "No eligible commit.",
             ...(!removed ? { worktree: path } : {}),
-          } });
+          });
         }
       }
     }
@@ -405,7 +475,7 @@ export default function (pi: ExtensionAPI) {
     try {
       ctx.ui.setStatus("queue-run", "Checking the starting integration commit");
       // A broken base is not a worker failure. Reuse the first slot after this check.
-      await withSlot(start, { phase: "checking", remaining: 0, applied: 0, setAside: 0 },
+      await withSlot(start, [],
         (path) => verify(path, plan.checks, signal));
       await Promise.all(Object.entries(plan.agents).map(async ([agent, queue]) => {
         const lane = run.lanes.get(agent)!;

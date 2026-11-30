@@ -288,3 +288,83 @@ test('two checkouts verify in parallel but a stale check cannot authorize integr
     await rm(root, {recursive: true, force: true});
   }
 });
+
+for (const broken of [false, true]) {
+  test(broken ? 'a failed batch isolates the failing contribution' : 'a passing batch is checked once and published together',
+    {timeout: 20_000}, async () => {
+      const root = await mkdtemp(join(tmpdir(), 'queue-batch-test-'));
+      const done = latch(), bothCommits = latch();
+      const commands = new Map(), checks = [], reports = [], leftovers = new Set();
+      let workers = 0;
+      const note = text => {
+        reports.push(text);
+        for (const match of text.matchAll(/^(?:Preserved worktree|Check log): (.+)$/gm)) leftovers.add(match[1]);
+      };
+      try {
+        await git(root, 'init', '-b', 'review/fixture');
+        await git(root, 'config', 'user.name', 'Fixture');
+        await git(root, 'config', 'user.email', 'fixture@example.invalid');
+        await mkdir(join(root, '.pi/agent-queues'), {recursive: true});
+        for (const id of ['A', 'B']) {
+          await writeFile(join(root, `.pi/agent-queues/${id}.json`), JSON.stringify([{id, instructions: `Add ${id}`, paths: [id]}]));
+        }
+        await writeFile(join(root, '.pi/agent-queues.json'), JSON.stringify({
+          version: 2, checkConcurrency: 2, integrationBatchSize: 2, checks: [['check-fixture']], agents: ['A', 'B'],
+        }));
+        await git(root, 'add', '.');
+        await git(root, 'commit', '-m', 'fixture');
+        const ok = {code: 0, stdout: '', stderr: ''};
+        extension({
+          registerCommand: (name, command) => commands.set(name, command.handler), on() {},
+          sendMessage: message => note(message.content),
+          async exec(cmd, args, {cwd}) {
+            if (cmd === 'git') return execute(cwd, cmd, args);
+            if (cmd === 'pi-bolt') {
+              if (args.at(-1).includes('Repair the following')) {
+                note(args.at(-1));
+                return {...ok, stdout: 'Cannot repair fixture failure.'};
+              }
+              const id = basename(cwd).at(-1);
+              await writeFile(join(cwd, id), `${id}\n`);
+              await git(cwd, 'add', id);
+              await git(cwd, 'commit', '-m', id);
+              if (++workers === 2) bothCommits.release();
+              await bothCommits.wait;
+            } else if (cmd === 'check-fixture') {
+              const files = await git(cwd, 'diff', '--cached', '--name-only');
+              if (files) checks.push(files.split('\n').join(','));
+              if (broken && files.split('\n').includes('B')) return {code: 1, stdout: 'B failed', stderr: ''};
+            }
+            return ok;
+          },
+        });
+        const ctx = {cwd: root, hasUI: true, isIdle: () => true, hasPendingMessages: () => false, ui: {
+          setStatus(_key, value) { if (value === undefined) done.release(); }, notify: note,
+        }};
+        await commands.get('queue-run')('', ctx);
+        await done.wait;
+        const load = async id => JSON.parse(await git(root, 'show', `HEAD:.pi/agent-queues/${id}.json`))[0].result;
+        assert.deepEqual(checks.sort(), broken ? ['A', 'A,B', 'B'] : ['A,B'], reports.join('\n'));
+        const a = await load('A'), b = await load('B');
+        assert.equal(a.state, 'applied');
+        assert.equal(b.state, broken ? 'failed' : 'applied');
+        await git(root, 'merge-base', '--is-ancestor', a.commit, 'HEAD');
+        if (broken) {
+          assert.match(b.reason, /B failed/);
+          assert.equal(await git(root, 'ls-tree', '--name-only', 'HEAD', 'B'), '');
+        } else {
+          await git(root, 'merge-base', '--is-ancestor', b.commit, 'HEAD');
+          assert.equal(await git(root, 'show', '-s', '--format=%P', 'HEAD').then(s => s.split(' ').length), 3);
+        }
+      } finally {
+        for (const path of leftovers) {
+          if (basename(path) === 'check.log') await rm(dirname(path), {recursive: true, force: true});
+          else {
+            await execute(root, 'git', ['worktree', 'remove', path]);
+            await rmdir(dirname(path)).catch(() => {});
+          }
+        }
+        await rm(root, {recursive: true, force: true});
+      }
+    });
+}
