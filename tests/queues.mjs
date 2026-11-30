@@ -213,3 +213,78 @@ test('agents advance independently while one integration queue checks their comm
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test('two checkouts verify in parallel but a stale check cannot authorize integration', {timeout: 20_000}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'queue-parallel-test-'));
+  const bothChecking = latch(), firstApplied = latch(), done = latch();
+  const commands = new Map(), paths = new Set(), phases = [], reports = [];
+  const checkedB = [];
+  let running = 0, peak = 0;
+  try {
+    await git(root, 'init', '-b', 'review/fixture');
+    await git(root, 'config', 'user.name', 'Fixture');
+    await git(root, 'config', 'user.email', 'fixture@example.invalid');
+    await mkdir(join(root, '.pi'));
+    await writeFile(join(root, '.pi/agent-queues.json'), JSON.stringify({
+      version: 1, checkConcurrency: 2, checks: [['check-fixture']],
+      agents: {first: [{id: 'A', instructions: 'Add A', paths: ['A']}],
+        second: [{id: 'B', instructions: 'Add B', paths: ['B']}]},
+    }));
+    await git(root, 'add', '.');
+    await git(root, 'commit', '-m', 'fixture');
+    const start = await git(root, 'rev-parse', 'HEAD');
+    extension({
+      registerCommand: (name, command) => commands.set(name, command.handler), on() {},
+      sendMessage: message => {
+        reports.push(message.content);
+        if (message.content.startsWith('first / A\nApplied')) firstApplied.release();
+      },
+      async exec(cmd, args, {cwd}) {
+        if (cmd === 'git') return execute(cwd, cmd, args);
+        if (cmd === 'pi-bolt') {
+          const id = basename(cwd).at(-1);
+          await writeFile(join(cwd, id), `${id}\n`);
+          await git(cwd, 'add', id);
+          await git(cwd, 'commit', '-m', id);
+        } else if (cmd === 'check-fixture') {
+          const staged = await git(cwd, 'diff', '--cached', '--name-only');
+          if (staged) {
+            paths.add(cwd);
+            peak = Math.max(peak, ++running);
+            if (running === 2) bothChecking.release();
+            if (staged === 'A') await bothChecking.wait;
+            if (staged === 'B') {
+              const base = await git(cwd, 'rev-parse', 'HEAD');
+              checkedB.push(base);
+              if (base === start) await firstApplied.wait;
+              else assert.equal(await readFile(join(cwd, 'A'), 'utf8'), 'A\n');
+            }
+            running--;
+          }
+        }
+        return {code: 0, stdout: '', stderr: ''};
+      },
+    });
+    const ctx = {cwd: root, hasUI: true, isIdle: () => true, hasPendingMessages: () => false, ui: {
+      setStatus(_key, value) {
+        if (value === undefined) done.release();
+        else phases.push(value);
+      },
+      notify: text => reports.push(text),
+    }};
+    await commands.get('queue-run')('', ctx);
+    const timeout = setTimeout(() => { bothChecking.release(); firstApplied.release(); }, 8000);
+    await done.wait;
+    clearTimeout(timeout);
+    assert.equal(peak, 2, reports.join('\n'));
+    assert.equal(paths.size, 2);
+    assert.deepEqual(checkedB, [start, await git(root, 'rev-parse', 'HEAD^1')]);
+    assert.ok(phases.some(phase => phase.includes('rechecking after branch advanced')));
+    assert.match(reports.join('\n'), /second \/ B\nApplied/);
+    assert.equal(await git(root, 'show', 'HEAD:B'), 'B');
+    const worktrees = await git(root, 'worktree', 'list', '--porcelain');
+    assert.equal(worktrees.split('\n\n').length, 1, worktrees);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});

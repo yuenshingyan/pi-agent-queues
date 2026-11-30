@@ -1,8 +1,8 @@
 # Pi Agent Queues
 
 Run up to ten independent agent queues in a single Pi-Bolt session. Each agent
-owns a queue and works in a separate Git worktree. A single integration queue
-checks and applies passing commits locally. A repair does not block other
+owns a queue and works in a separate Git worktree. Checks can run in parallel,
+but one integration queue applies passing commits locally. A repair does not block other
 agents from submitting contributions.
 
 ## Try it
@@ -26,6 +26,7 @@ Replace the example assignments and checks with your project's own:
 ```json
 {
   "version": 2,
+  "checkConcurrency": 2,
   "checks": [["npm", "test"]],
   "agents": ["agent-01"]
 }
@@ -49,8 +50,11 @@ integration or failure. A directory overlaps each path under it. An assignment
 without `paths` runs alone. `hold` is an optional reason to skip an assignment. Checks
 receive argument arrays, not shell strings. They must run in a fresh worktree
 without modifying tracked files or creating untracked output that Git does not
-ignore. An optional `cleanup` list runs commands in the integration worktree
-before removal. Use it to remove only disposable check output that the checks
+ignore. The optional `checkConcurrency` setting accepts an integer from 1 to 4.
+The default is 1. Set it above 1 only if checks can use separate worktrees and
+build outputs or safely serialize any shared resource. The bound covers all
+checks, including rechecks. An optional `cleanup` list runs commands in each
+integration worktree before removal. Use it to remove only disposable check output that the checks
 created there. If the plan supplies `prepare` commands, list their output files
 in `generated`. The coordinator runs these commands after staging a contribution
 and before checking it. Workers cannot commit those output files.
@@ -66,8 +70,11 @@ permissions as Pi-Bolt. Worktrees separate Git changes, not permissions.
 | `/queue-status agent-01` | Show one agent's current task, state, and counts. |
 | `/queue-stop` | Let active assignments finish without starting new ones. |
 
-The coordinator checks the starting commit first. It then checks contributions
-against the latest passing integration commit. Failed checks report both output
+The coordinator checks the starting commit first. With parallel checks, each
+contribution is staged and checked against a snapshot of the latest integrated
+commit. If that commit advances before integration, the coordinator stages the
+contribution on the new tip and checks it again. Otherwise it applies the exact
+commit that passed. Failed checks report both output
 streams and link to a private temporary log with the captured output. The logs
 stay outside the Git checkout. On failure, the owning agent
 gets the diagnostic and up to two repair attempts. Passing contributions are
